@@ -153,3 +153,26 @@ with case-insensitive `Assert-Equal`, so the same alias-failure class can reappe
 the local comparer into `Test-Helpers.psm1` is available as a follow-up once these regression tests
 exist. Making the POSIX fallback loud may surface a real failure on a CI runner where `/bin/pwd`
 behaves unexpectedly — that is the intended outcome, not a regression to suppress.
+
+## Implementation
+
+**Approach built:** A - Harden in place (`tests/Test-Hooks.ps1` only)
+
+**Files changed:**
+- `tests/Test-Hooks.ps1` (+188/-26) — `Resolve-Issue628CanonicalPath` now raises instead of degrading to the raw spelling when `/bin/pwd -P` fails (POSIX) or `GetLongPathName` fails for a segment that exists on disk (Windows), with the missing-tail non-expansion kept and documented; drive-root casing normalised so `GetPathRoot`'s `c:\` vs `C:\` cannot leak into a comparison. New `Add-Issue628NativePathType` extracts the P/Invoke type and adds `GetShortPathName` so the 8.3 test can build an alias. New `Test-Issue628PathEqual` is the single platform-aware comparer (case-insensitive on Windows/macOS, case-sensitive on Linux) used by both assertions in `Assert-VerifyCwdMarker`, replacing the `Assert-Equal` (`-eq`, case-insensitive) vs `Select-Object -Unique` (case-sensitive) disagreement. `Assert-VerifyCwdMarker` catches resolution failure and records it via `Write-TestResult -Status Fail` so the run still reaches `Write-TestSummary`, and both `-Message` strings now print raw recorded paths and canonical values. New `#672` block adds the four required coverage cases plus `Measure-Issue672RecordedFailure`, which rewinds the suite tally around the two deliberate-failure probes.
+
+`tests/Test-Helpers.psm1`, `tests/Run-Tests.ps1` and the production hook were not touched, as the decision required. No new test file.
+
+**Regression test:** `tests/Test-Hooks.ps1`, block `#672: canonical path comparison`. Runs with `pwsh tests/Test-Hooks.ps1` → 74 passed, 0 failed, 1 skipped (the macOS alias case skips off-macOS).
+
+**Verified both ways:**
+- With the resolution-failure guard removed from `Assert-VerifyCwdMarker` (direct `Resolve-Issue628CanonicalPath` calls, no `try/catch`): `✗ #672: an unresolvable path records a failure instead of throwing` — *"Expected a recorded failure and no exception for 'C:\Users\...\Temp\dotbot-628-5130d903\never-created', got 0 failure(s); exception: Cannot find path '...\never-created' because it does not exist."* Suite: 73 passed, 1 failed, exit 1.
+- With the Windows expansion loop's result discarded (`$resolved = $expanded` removed): `✗ #672 Windows: an 8.3 short name canonicalizes to its long spelling` — *"'%TEMP%\DO9065~1' canonicalized to '%TEMP%\DO9065~1'; '%TEMP%\dotbot-628-493b4606' canonicalized to '%TEMP%\dotbot-628-493b4606'."* (temp root redacted) Suite: 73 passed, 1 failed, exit 1.
+- Restored, both green: 74 passed, 0 failed, 1 skipped, exit 0.
+
+The macOS alias assertion could only be observed as a skip from this Windows host; it runs for real in the macOS CI job.
+
+**Out of scope, noticed anyway:**
+- The macOS and POSIX branches remain unexercised from a Windows host. The macOS alias test and the new `/bin/pwd -P` raise are first verified by the macOS/Ubuntu CI jobs; if a runner's `/bin/pwd` misbehaves, the helper will now fail loudly rather than silently weaken the comparison. That is the intended behaviour, not a regression to suppress.
+- `Test-Issue628PathEqual` is a clean lift into `tests/Test-Helpers.psm1` as `Assert-PathEqual`, which would let `Test-Worktree.ps1`, `Test-Executor.ps1` and `Test-DependencyPathResolution.ps1` stop comparing raw path spellings with case-insensitive `Assert-Equal`. Deliberately deferred — Option B was declined — but the regression tests that would make the migration safe now exist.
+- `.claude/skills/design-system/SKILL.md` was already deleted in the worktree when this session started, unrelated to this task. It was restored from `HEAD` rather than committed, so it is not swept into this branch.
