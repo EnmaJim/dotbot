@@ -443,17 +443,57 @@ function Invoke-EnterDoneOutOfProcess {
     try { return ($out -join "`n") | ConvertFrom-Json -ErrorAction Stop } catch { return $null }
 }
 
-function Resolve-Issue628CanonicalPath {
-    # Compare filesystem locations rather than their textual aliases.
-    # GetLongPathName expands Windows short-name segments. On POSIX, pwd -P
-    # follows symlinked path components (notably macOS
-    # /var -> /private/var) to match the cwd reported by child pwsh.
-    param([Parameter(Mandatory)] [string]$Path)
+$script:Issue628CanonicalDiagnostics = [System.Collections.Generic.List[string]]::new()
 
-    $resolved = (Resolve-Path -LiteralPath $Path -ErrorAction Stop).ProviderPath
-    if ($IsWindows) {
-        if (-not ('DotbotTestNativePath' -as [type])) {
-            Add-Type -TypeDefinition @'
+function Clear-Issue628CanonicalDiagnostics {
+    $script:Issue628CanonicalDiagnostics.Clear()
+}
+
+function Get-Issue628CanonicalDiagnostics {
+    return ($script:Issue628CanonicalDiagnostics -join '; ')
+}
+
+function Get-Issue628PathComparer {
+    # Windows aliases differ only in spelling, never in case; every other
+    # platform can hold /tmp/Foo and /tmp/foo as two distinct directories.
+    if ($IsWindows) { return [System.StringComparer]::OrdinalIgnoreCase }
+    return [System.StringComparer]::Ordinal
+}
+
+function Get-Issue628DistinctPathCount {
+    param([Parameter(Mandatory)] [AllowEmptyCollection()] [string[]]$Paths)
+    $distinct = [System.Collections.Generic.HashSet[string]]::new((Get-Issue628PathComparer))
+    foreach ($path in $Paths) {
+        if ($null -ne $path) { [void]$distinct.Add($path) }
+    }
+    return $distinct.Count
+}
+
+function Assert-CanonicalPathEqual {
+    # Assert-Equal compares with -eq, which is case-insensitive on every
+    # platform; canonical paths need the platform's own case rules instead.
+    param(
+        [Parameter(Mandatory)] [string]$Name,
+        $Expected,
+        $Actual,
+        [string]$Message = ''
+    )
+    $equal = if ($null -eq $Expected -or $null -eq $Actual) {
+        $false
+    } else {
+        (Get-Issue628PathComparer).Equals([string]$Expected, [string]$Actual)
+    }
+    if ($equal) {
+        Write-TestResult -Name $Name -Status Pass
+    } else {
+        $msg = if ($Message) { $Message } else { "Expected canonical path '$Expected' but got '$Actual'" }
+        Write-TestResult -Name $Name -Status Fail -Message $msg
+    }
+}
+
+function Initialize-Issue628NativePathShim {
+    if ('DotbotTestNativePath' -as [type]) { return }
+    Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -462,9 +502,44 @@ public static class DotbotTestNativePath
 {
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     public static extern uint GetLongPathName(string shortPath, StringBuilder longPath, uint bufferLength);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern uint GetShortPathName(string longPath, StringBuilder shortPath, uint bufferLength);
 }
 '@
-        }
+}
+
+function Get-Issue628ShortPathName {
+    # Returns $Path unchanged when the volume has 8.3 name creation disabled.
+    param([Parameter(Mandatory)] [string]$Path)
+    Initialize-Issue628NativePathShim
+    $buffer = [System.Text.StringBuilder]::new(32768)
+    $length = [DotbotTestNativePath]::GetShortPathName($Path, $buffer, [uint32]$buffer.Capacity)
+    if ($length -gt 0 -and $length -lt $buffer.Capacity) { return $buffer.ToString() }
+    return $Path
+}
+
+function Resolve-Issue628CanonicalPath {
+    # Compare filesystem locations rather than their textual aliases.
+    # GetLongPathName expands Windows short-name segments. On POSIX, pwd -P
+    # follows symlinked path components (notably macOS
+    # /var -> /private/var) to match the cwd reported by child pwsh.
+    #
+    # Returns $null for an unresolvable path and records why, so the caller
+    # reports one named failed assertion instead of letting the file's
+    # $ErrorActionPreference = "Stop" abort the run before Write-TestSummary.
+    # Both soft fallbacks below record their reason in the same diagnostics.
+    param([Parameter(Mandatory)] [string]$Path)
+
+    try {
+        $resolved = (Resolve-Path -LiteralPath $Path -ErrorAction Stop).ProviderPath
+    } catch {
+        $script:Issue628CanonicalDiagnostics.Add("could not resolve '$Path': $($_.Exception.Message)")
+        return $null
+    }
+
+    if ($IsWindows) {
+        Initialize-Issue628NativePathShim
         # Expand one existing component at a time. GetLongPathName can return
         # access denied for a deeper child even though an earlier 8.3 segment
         # (for example the user profile) is resolvable. Keeping each successful
@@ -475,10 +550,12 @@ public static class DotbotTestNativePath
             $candidate = Join-Path $expanded $segment
             $buffer = [System.Text.StringBuilder]::new(32768)
             $length = [DotbotTestNativePath]::GetLongPathName($candidate, $buffer, [uint32]$buffer.Capacity)
-            $expanded = if ($length -gt 0 -and $length -lt $buffer.Capacity) {
-                $buffer.ToString()
+            if ($length -gt 0 -and $length -lt $buffer.Capacity) {
+                $expanded = $buffer.ToString()
             } else {
-                $candidate
+                $win32Error = [System.Runtime.InteropServices.Marshal]::GetLastWin32Error()
+                $script:Issue628CanonicalDiagnostics.Add("GetLongPathName left '$candidate' unexpanded (returned $length, win32 error $win32Error)")
+                $expanded = $candidate
             }
         }
         $resolved = $expanded
@@ -492,6 +569,8 @@ public static class DotbotTestNativePath
         }
         if ($physicalExit -eq 0 -and $physical) {
             $resolved = ([string]$physical).Trim()
+        } else {
+            $script:Issue628CanonicalDiagnostics.Add("/bin/pwd -P left '$resolved' unresolved (exit $physicalExit)")
         }
     }
 
@@ -507,12 +586,105 @@ function Assert-VerifyCwdMarker {
     )
     $lines = if (Test-Path -LiteralPath $MarkerFile) { @(Get-Content -LiteralPath $MarkerFile) } else { @() }
     Assert-Equal -Name "$Name`: verify chain ran (5 stub hooks recorded cwd)" -Expected 5 -Actual $lines.Count
+
+    Clear-Issue628CanonicalDiagnostics
     $canonicalExpected = Resolve-Issue628CanonicalPath -Path $ExpectedDir
     $canonicalLines = @($lines | ForEach-Object { Resolve-Issue628CanonicalPath -Path ([string]$_).Trim() })
-    Assert-Equal -Name "$Name`: verify chain cwd" -Expected $canonicalExpected -Actual ($canonicalLines | Select-Object -First 1) `
-        -Message "Expected every stub to run in '$ExpectedDir' ('$canonicalExpected' canonical), got: $($lines -join ', ')"
-    Assert-True -Name "$Name`: cwd consistent across the whole chain" `
-        -Condition (@($canonicalLines | Select-Object -Unique).Count -eq 1)
+    $diagnostics = Get-Issue628CanonicalDiagnostics
+    $diagnosticTail = if ($diagnostics) { " Canonicalization diagnostics: $diagnostics" } else { '' }
+
+    Assert-CanonicalPathEqual -Name "$Name`: verify chain cwd" -Expected $canonicalExpected -Actual ($canonicalLines | Select-Object -First 1) `
+        -Message "Expected every stub to run in '$ExpectedDir' ('$canonicalExpected' canonical), got: $($lines -join ', ').$diagnosticTail"
+
+    $consistencyName = "$Name`: cwd consistent across the whole chain"
+    $unresolvable = @($canonicalLines | Where-Object { $null -eq $_ }).Count
+    if ($unresolvable -gt 0) {
+        Write-TestResult -Name $consistencyName -Status Fail `
+            -Message "$unresolvable of $($canonicalLines.Count) recorded cwds could not be canonicalized.$diagnosticTail"
+    } else {
+        Assert-True -Name $consistencyName `
+            -Condition ((Get-Issue628DistinctPathCount -Paths $canonicalLines) -eq 1) `
+            -Message "Recorded cwds disagree: $($lines -join ', ').$diagnosticTail"
+    }
+}
+
+# --- Canonicalizer: direct coverage of the aliases the CWD scenarios depend on
+$fx = New-Issue628FixtureDir
+try {
+    Clear-Issue628CanonicalDiagnostics
+
+    $alphaDir = Join-Path $fx 'alpha'
+    $betaDir  = Join-Path $fx 'beta'
+    New-Item -ItemType Directory -Force -Path $alphaDir, $betaDir | Out-Null
+    $canonicalAlpha = Resolve-Issue628CanonicalPath -Path $alphaDir
+    $canonicalBeta  = Resolve-Issue628CanonicalPath -Path $betaDir
+    $alphaEqualsBeta = (Get-Issue628PathComparer).Equals($canonicalAlpha, $canonicalBeta)
+    Assert-True -Name "canonicalizer: genuinely different directories stay different" `
+        -Condition (-not $alphaEqualsBeta) `
+        -Message "Canonicalization collapsed '$alphaDir' and '$betaDir' onto '$canonicalAlpha'"
+
+    Assert-Equal -Name "canonicalizer: path comparison follows the platform's case rules" `
+        -Expected ([bool]$IsWindows) `
+        -Actual ((Get-Issue628PathComparer).Equals('/tmp/Foo', '/tmp/foo')) `
+        -Message "Path comparison must ignore case on Windows and honour it everywhere else"
+
+    $missingDir = Join-Path $fx ('missing-' + [guid]::NewGuid().ToString('N').Substring(0,8))
+    Clear-Issue628CanonicalDiagnostics
+    $canonicalMissing = 'unset'
+    $canonicalMissingThrew = $false
+    try { $canonicalMissing = Resolve-Issue628CanonicalPath -Path $missingDir } catch { $canonicalMissingThrew = $true }
+    Assert-True -Name "canonicalizer: unresolvable path reports instead of aborting the suite" `
+        -Condition ((-not $canonicalMissingThrew) -and ($null -eq $canonicalMissing)) `
+        -Message "Expected a null result with a recorded diagnostic; threw=$canonicalMissingThrew value='$canonicalMissing'"
+    Assert-True -Name "canonicalizer: unresolvable path is surfaced in the diagnostics" `
+        -Condition ((Get-Issue628CanonicalDiagnostics) -like "*$missingDir*") `
+        -Message "Diagnostics did not mention '$missingDir': $(Get-Issue628CanonicalDiagnostics)"
+    Clear-Issue628CanonicalDiagnostics
+
+    $macAliasTest = "canonicalizer: macOS /var and /private/var spellings collapse to one path"
+    if (-not $IsMacOS) {
+        Write-TestResult -Name $macAliasTest -Status Skip -Message "macOS-only: /var -> /private/var symlink alias"
+    } else {
+        $aliasDir = New-Issue628FixtureDir
+        try {
+            $probeName = 'probe.txt'
+            Set-Content -LiteralPath (Join-Path $aliasDir $probeName) -Value 'probe' -Encoding utf8NoBOM
+            $privateDir = '/private' + $aliasDir
+            $sameDirectory = ($aliasDir -cne $privateDir) -and (Test-Path -LiteralPath (Join-Path $privateDir $probeName))
+            if (-not $sameDirectory) {
+                Write-TestResult -Name $macAliasTest -Status Skip `
+                    -Message "Temp path '$aliasDir' is not reachable through a /private alias on this host"
+            } else {
+                Assert-CanonicalPathEqual -Name $macAliasTest `
+                    -Expected (Resolve-Issue628CanonicalPath -Path $aliasDir) `
+                    -Actual (Resolve-Issue628CanonicalPath -Path $privateDir) `
+                    -Message "'$aliasDir' and '$privateDir' are the same directory but canonicalized differently"
+            }
+        } finally {
+            Remove-Item -LiteralPath $aliasDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    $shortNameTest = "canonicalizer: Windows 8.3 short and long spellings collapse to one path"
+    if (-not $IsWindows) {
+        Write-TestResult -Name $shortNameTest -Status Skip -Message "Windows-only: 8.3 short-name alias"
+    } else {
+        $longLeaf = 'dotbot-issue672-long-directory-name-for-alias-coverage'
+        $longDir  = Join-Path $fx $longLeaf
+        New-Item -ItemType Directory -Force -Path $longDir | Out-Null
+        $shortDir = Get-Issue628ShortPathName -Path $longDir
+        if ([System.IO.Path]::GetFileName($shortDir) -eq $longLeaf) {
+            Write-TestResult -Name $shortNameTest -Status Skip `
+                -Message "8.3 name creation is disabled on this volume ('$shortDir')"
+        } else {
+            Assert-CanonicalPathEqual -Name $shortNameTest `
+                -Expected (Resolve-Issue628CanonicalPath -Path $longDir) `
+                -Actual (Resolve-Issue628CanonicalPath -Path $shortDir) `
+                -Message "'$shortDir' is the 8.3 alias of '$longDir' but canonicalized differently"
+        }
+    }
+} finally {
+    Remove-Item -LiteralPath $fx -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 # --- Scenario 1: worktree registry entry exists and is valid → worktree_path wins

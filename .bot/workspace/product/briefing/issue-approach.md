@@ -141,3 +141,62 @@ All changes are confined to `tests/Test-Hooks.ps1`. `tests/Test-Helpers.psm1`,
   build. That is a true finding, not a regression to be papered over.
 - Item 4 - real macOS/Ubuntu/Windows CI confirmation - cannot be closed in this worktree and still
   requires an actual CI run.
+
+## Implementation
+
+**Approach built:** A - Harden in place, inside `tests/Test-Hooks.ps1`.
+
+**Files changed:**
+- `tests/Test-Hooks.ps1` - added `Assert-CanonicalPathEqual`, `Get-Issue628PathComparer`,
+  `Get-Issue628DistinctPathCount`, `Initialize-Issue628NativePathShim`, `Get-Issue628ShortPathName`
+  and a `Clear-`/`Get-Issue628CanonicalDiagnostics` pair; guarded the `Resolve-Path` in
+  `Resolve-Issue628CanonicalPath` so an unresolvable path returns `$null` with a recorded reason
+  instead of aborting the script, and made both soft fallbacks record their reason; repointed
+  `Assert-VerifyCwdMarker` at the platform-aware comparer (replacing `Assert-Equal` and
+  `Select-Object -Unique`) and made an uncanonicalizable marker line a named failed assertion; added
+  a direct-coverage block before the five CWD scenarios (macOS `/var` -> `/private/var`, Windows 8.3
+  alias, negative case, platform case rules, unresolvable-path reporting).
+
+No other file was modified. `tests/Test-Helpers.psm1`, `tests/Test-MockHarnessProviders.ps1`,
+`tests/Test-MockClaude.ps1` and `tests/Run-Tests.ps1` are untouched, as the decision required.
+
+**Regression test:** `tests/Test-Hooks.ps1`, run with `pwsh tests/Test-Hooks.ps1`.
+Result on Windows 11: **76 passed, 0 failed, 1 skipped / 77 total (23.6s), exit 0** — up from
+71 passed. The one skip is the macOS leg (`macOS-only: /var -> /private/var symlink alias`); the
+Windows 8.3 leg ran for real on this volume rather than skipping.
+
+**Verified both ways** (each revert applied to `tests/Test-Hooks.ps1`, suite re-run, then restored):
+
+1. Restored the bare `$resolved = (Resolve-Path -LiteralPath $Path -ErrorAction Stop).ProviderPath`
+   -> 2 failures:
+   - `canonicalizer: unresolvable path reports instead of aborting the suite: Expected a null result
+     with a recorded diagnostic; threw=True value='unset'`
+   - `canonicalizer: unresolvable path is surfaced in the diagnostics: Diagnostics did not mention
+     'C:\Users\...\Temp\dotbot-628-d39719a2\missing-2cc6b7b8':`
+2. Disabled the Windows `GetLongPathName` expansion branch -> 1 failure:
+   - `canonicalizer: Windows 8.3 short and long spellings collapse to one path:
+     'C:\Users\...\Temp\DO9E90~1\DOTBOT~1' is the 8.3 alias of
+     'C:\Users\...\Temp\dotbot-628-08cf69e6\dotbot-issue672-long-directory-name-for-alias-coverage'
+     but canonicalized differently`
+3. Forced `Get-Issue628PathComparer` to `Ordinal` on every platform -> 1 failure:
+   - `canonicalizer: path comparison follows the platform's case rules: Path comparison must ignore
+     case on Windows and honour it everywhere else`
+
+The macOS leg could not be observed failing here — it skips off macOS by design. Its assertion is
+constructed so it cannot pass vacuously: it only runs once a probe file written through the
+`/var` spelling is readable through the `/private` spelling, proving both name one physical
+directory, and it compares the two canonicalized results with the ordinal comparer.
+
+**Out of scope, noticed anyway:**
+- The three near-duplicate canonicalizers remain: `Resolve-Issue628CanonicalPath`
+  (`tests/Test-Hooks.ps1`), `Get-CanonicalCwd` (`tests/Test-MockHarnessProviders.ps1:89-98`) and its
+  inline copy (`tests/Test-MockClaude.ps1:297-307`). Option B is now a clean follow-up on top of a
+  hardened helper, as the decision anticipated.
+- Switching to ordinal comparison off Windows may surface a pre-existing case discrepancy in the
+  marker paths as a new red build on Linux CI. Accepted by the decision as a true finding.
+- Item 4 of the briefing — real macOS / Ubuntu / Windows CI confirmation, and
+  `pwsh tests/Run-Tests.ps1` layers 1-3 — is still open. Per this task's rules the full suite was not
+  run here; only `tests/Test-Hooks.ps1`.
+- The worktree arrived with an unrelated pending deletion of `.claude/skills/design-system/SKILL.md`.
+  It is not part of this issue, so it was restored with `git restore` rather than committed, leaving
+  the tree clean.
