@@ -609,6 +609,114 @@ try {
 }
 
 # ═══════════════════════════════════════════════════════════════════════════
+# #672: Resolve-Issue628CanonicalPath compares physical locations, not spellings
+# ═══════════════════════════════════════════════════════════════════════════
+#
+# The five scenarios above exercise canonicalization only incidentally, and
+# only when the host happens to spell paths in more than one way. These tests
+# drive Resolve-Issue628CanonicalPath directly so each alias form is pinned:
+# macOS /var vs /private/var, Windows 8.3 short vs long names, and the
+# negative direction — canonicalization must never soften into substring,
+# suffix or existence-only matching.
+
+Write-Host ""
+Write-Host "  #672: canonical path comparison (macOS /private, Windows 8.3, negative)" -ForegroundColor Cyan
+Write-Host "  ──────────────────────────────────────────────────" -ForegroundColor DarkGray
+
+if ($IsMacOS) {
+    $fx = New-Issue628FixtureDir
+    try {
+        # '/private' is hard-coded here deliberately: it is the alias spelling
+        # under test, not a shortcut the implementation may copy. The fixture
+        # asserts the spelling; Resolve-Issue628CanonicalPath must arrive at
+        # the same answer through pwd -P without knowing the prefix.
+        $privateTwin = '/private' + $fx
+        if (Test-Path -LiteralPath $privateTwin) {
+            Assert-True -Name "#672 macOS alias: raw /var and /private/var spellings differ" `
+                -Condition ($fx -ne $privateTwin) `
+                -Message "Fixture is vacuous unless the two raw spellings really are different strings"
+            $canonicalVar     = Resolve-Issue628CanonicalPath -Path $fx
+            $canonicalPrivate = Resolve-Issue628CanonicalPath -Path $privateTwin
+            Assert-Equal -Name "#672 macOS alias: both spellings canonicalize to one value" `
+                -Expected $canonicalPrivate -Actual $canonicalVar `
+                -Message "'$fx' and '$privateTwin' are the same directory; canonical values must match"
+        } else {
+            Write-TestResult -Name "#672 macOS alias: /var vs /private/var" -Status Skip `
+                -Message "Temp path '$fx' has no /private twin on this host"
+        }
+    } finally {
+        Remove-Item -LiteralPath $fx -Recurse -Force -ErrorAction SilentlyContinue
+    }
+} else {
+    Write-TestResult -Name "#672 macOS alias: /var vs /private/var" -Status Skip `
+        -Message "macOS only (/var is a symlink to /private/var there)"
+}
+
+if ($IsWindows) {
+    $fx = New-Issue628FixtureDir
+    try {
+        $longDir = Join-Path $fx 'issue672-short-name-alias-fixture'
+        New-Item -ItemType Directory -Force -Path $longDir | Out-Null
+        $shortDir = $null
+        try {
+            $fileSystem = New-Object -ComObject Scripting.FileSystemObject
+            $shortDir = [string]$fileSystem.GetFolder($longDir).ShortPath
+        } catch {
+            $shortDir = $null
+        }
+        if ($shortDir -and $shortDir -ne $longDir -and $shortDir -match '~') {
+            Assert-True -Name "#672 Windows alias: raw short and long spellings differ" `
+                -Condition ($shortDir -ne $longDir) `
+                -Message "Fixture is vacuous unless the 8.3 alias really is a different string"
+            $canonicalLong  = Resolve-Issue628CanonicalPath -Path $longDir
+            $canonicalShort = Resolve-Issue628CanonicalPath -Path $shortDir
+            Assert-Equal -Name "#672 Windows alias: 8.3 short name canonicalizes to the long name" `
+                -Expected $canonicalLong -Actual $canonicalShort `
+                -Message "'$shortDir' is the 8.3 alias of '$longDir'; canonical values must match"
+        } else {
+            Write-TestResult -Name "#672 Windows alias: 8.3 short vs long name" -Status Skip `
+                -Message "8.3 name generation unavailable for '$longDir'"
+        }
+    } finally {
+        Remove-Item -LiteralPath $fx -Recurse -Force -ErrorAction SilentlyContinue
+    }
+} else {
+    Write-TestResult -Name "#672 Windows alias: 8.3 short vs long name" -Status Skip `
+        -Message "Windows only (8.3 short-name aliases)"
+}
+
+$fx = New-Issue628FixtureDir
+try {
+    $fixtureDir = Join-Path $fx 'fixture'
+    $siblingDir = Join-Path $fx 'sibling'
+    $prefixDir  = Join-Path $fx 'fixture-extra'
+    New-Item -ItemType Directory -Force -Path $fixtureDir, $siblingDir, $prefixDir | Out-Null
+
+    $canonicalFixture = Resolve-Issue628CanonicalPath -Path $fixtureDir
+    $canonicalSibling = Resolve-Issue628CanonicalPath -Path $siblingDir
+    $canonicalPrefix  = Resolve-Issue628CanonicalPath -Path $prefixDir
+
+    Assert-True -Name "#672 negative: distinct sibling directories never compare equal" `
+        -Condition ($canonicalFixture -ne $canonicalSibling) `
+        -Message "'$canonicalFixture' and '$canonicalSibling' are different directories"
+    Assert-True -Name "#672 negative: the prefix pair really is a textual prefix" `
+        -Condition ($canonicalPrefix.StartsWith($canonicalFixture)) `
+        -Message "Fixture is vacuous unless '$canonicalPrefix' starts with '$canonicalFixture'"
+    Assert-True -Name "#672 negative: a prefix path never compares equal (no substring match)" `
+        -Condition ($canonicalFixture -ne $canonicalPrefix) `
+        -Message "'$canonicalFixture' must not equal '$canonicalPrefix'"
+
+    $missingDir = Join-Path $fx 'never-created'
+    $canonicalizationThrew = $false
+    try { Resolve-Issue628CanonicalPath -Path $missingDir | Out-Null } catch { $canonicalizationThrew = $true }
+    Assert-True -Name "#672 negative: an unresolvable path fails loudly, never matches" `
+        -Condition $canonicalizationThrew `
+        -Message "Expected Resolve-Path -ErrorAction Stop to throw for '$missingDir'"
+} finally {
+    Remove-Item -LiteralPath $fx -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+# ═══════════════════════════════════════════════════════════════════════════
 # End-to-end: HTTP /tasks/<id>/status with aborting hook reverts on disk
 # ═══════════════════════════════════════════════════════════════════════════
 

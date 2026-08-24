@@ -157,3 +157,33 @@ rather than a failure.
 Issue #672 stays open until CI is green on all three legs; the behavioural fix landed via commit
 `3171560` rather than either of the two PRs opened against the issue, so the issue must be closed by
 hand once this coverage merges.
+
+## Implementation
+
+**Approach built:** A - Targeted coverage at the existing boundary.
+
+**Files changed:**
+- `tests/Test-Hooks.ps1` — added a `#672` coverage block (108 lines) immediately after Scenario 4 of the `#628` block, testing `Resolve-Issue628CanonicalPath` directly: a macOS `/var` vs `/private/var` alias test gated on `$IsMacOS`, a Windows 8.3 short-name alias test gated on `$IsWindows` with a `Write-TestResult -Status Skip` when 8.3 generation is unavailable on the volume, and a cross-platform negative test. No other file touched; no production file touched.
+
+**Regression test:** `tests/Test-Hooks.ps1`, run with `pwsh tests/Test-Hooks.ps1`. Result on this Windows host: **77 passed, 0 failed, 1 skipped** (the skip is the macOS-only alias test). The Windows 8.3 test did run — 8.3 aliases are available on this volume.
+
+**Verified both ways:** `Resolve-Issue628CanonicalPath` was temporarily stubbed to `return $Path` (its pre-fix raw-string behaviour). Two of the new tests failed:
+
+```
+✗ #672 Windows alias: 8.3 short name canonicalizes to the long name
+    'C:\Users\...\Temp\DO64AE~1\ISSUE6~1' is the 8.3 alias of
+    'C:\Users\...\Temp\dotbot-628-7adb06ef\issue672-short-name-alias-fixture';
+    canonical values must match
+✗ #672 negative: an unresolvable path fails loudly, never matches
+    Expected Resolve-Path -ErrorAction Stop to throw for
+    'C:\Users\...\Temp\dotbot-628-a90e86bd\never-created'
+
+Hooks Summary: 75 passed, 2 failed, 1 skipped / 78 total
+```
+
+Restoring the function returned the suite to 77 passed, 0 failed, 1 skipped. Note that the five pre-existing `#628` scenarios pass either way on this host, which is exactly the incidental-coverage gap the issue reports — the new tests are what pin the behaviour.
+
+**Out of scope, noticed anyway:**
+- The deferred items from the Decision section stand: a symlink fixture so the Linux and Windows legs exercise the POSIX/Windows branches rather than skipping, de-duplicating the three `Get-CanonicalCwd`/`Resolve-Issue628CanonicalPath` copies onto one shared helper, the silent `pwd -P` fallback at `tests/Test-Hooks.ps1:493-495`, and the hard-coded `/private` prefix in `New-TestProject` (`tests/Test-Helpers.psm1:336`).
+- `.claude/skills/design-system/SKILL.md` was deleted in the working tree at session start, unrelated to this task and never committed by any prior phase. Restored with `git checkout --` rather than committing the deletion, so the tree is clean without an out-of-scope change. If that deletion was intentional it needs to be redone deliberately.
+- Issue #672 still needs closing by hand once CI is green on all three legs — the behavioural fix landed via commit `3171560`, not via either PR opened against the issue.
