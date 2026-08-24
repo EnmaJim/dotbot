@@ -443,6 +443,46 @@ function Invoke-EnterDoneOutOfProcess {
     try { return ($out -join "`n") | ConvertFrom-Json -ErrorAction Stop } catch { return $null }
 }
 
+function Initialize-Issue628NativePath {
+    if ('DotbotTestNativePath' -as [type]) { return }
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public static class DotbotTestNativePath
+{
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern uint GetLongPathName(string shortPath, StringBuilder longPath, uint bufferLength);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern uint GetShortPathName(string longPath, StringBuilder shortPath, uint bufferLength);
+}
+'@
+}
+
+function Get-Issue628ShortPathAlias {
+    param([Parameter(Mandatory)] [string]$Path)
+
+    Initialize-Issue628NativePath
+    $buffer = [System.Text.StringBuilder]::new(32768)
+    $length = [DotbotTestNativePath]::GetShortPathName($Path, $buffer, [uint32]$buffer.Capacity)
+    if ($length -gt 0 -and $length -lt $buffer.Capacity) {
+        return $buffer.ToString()
+    }
+    return $Path
+}
+
+function Test-Issue628SamePath {
+    param(
+        [Parameter(Mandatory)] [AllowEmptyString()] [string]$Left,
+        [Parameter(Mandatory)] [AllowEmptyString()] [string]$Right
+    )
+
+    $comparison = if ($IsWindows) { [System.StringComparison]::OrdinalIgnoreCase } else { [System.StringComparison]::Ordinal }
+    return [string]::Equals($Left, $Right, $comparison)
+}
+
 function Resolve-Issue628CanonicalPath {
     # Compare filesystem locations rather than their textual aliases.
     # GetLongPathName expands Windows short-name segments. On POSIX, pwd -P
@@ -452,19 +492,7 @@ function Resolve-Issue628CanonicalPath {
 
     $resolved = (Resolve-Path -LiteralPath $Path -ErrorAction Stop).ProviderPath
     if ($IsWindows) {
-        if (-not ('DotbotTestNativePath' -as [type])) {
-            Add-Type -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-using System.Text;
-
-public static class DotbotTestNativePath
-{
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    public static extern uint GetLongPathName(string shortPath, StringBuilder longPath, uint bufferLength);
-}
-'@
-        }
+        Initialize-Issue628NativePath
         # Expand one existing component at a time. GetLongPathName can return
         # access denied for a deeper child even though an earlier 8.3 segment
         # (for example the user profile) is resolvable. Keeping each successful
@@ -490,12 +518,45 @@ public static class DotbotTestNativePath
         } finally {
             Pop-Location
         }
-        if ($physicalExit -eq 0 -and $physical) {
-            $resolved = ([string]$physical).Trim()
+        if ($physicalExit -ne 0 -or -not $physical) {
+            throw "Cannot canonicalize '$Path': /bin/pwd -P in '$resolved' exited $physicalExit with output '$physical'."
         }
+        $resolved = ([string]$physical).Trim()
     }
 
     return [System.IO.Path]::TrimEndingDirectorySeparator($resolved)
+}
+
+function Resolve-Issue628MarkerComparison {
+    param(
+        [Parameter(Mandatory)] [AllowEmptyCollection()] [string[]]$RecordedPaths,
+        [Parameter(Mandatory)] [string]$ExpectedDir
+    )
+
+    try {
+        $canonicalExpected = Resolve-Issue628CanonicalPath -Path $ExpectedDir
+        $canonicalRecorded = @($RecordedPaths | ForEach-Object { Resolve-Issue628CanonicalPath -Path ([string]$_).Trim() })
+    } catch {
+        return [pscustomobject]@{
+            Resolved          = $false
+            Error             = $_.Exception.Message
+            CanonicalExpected = $null
+            CanonicalRecorded = @()
+            MatchesExpected   = $false
+            Consistent        = $false
+        }
+    }
+
+    $first = if ($canonicalRecorded.Count -gt 0) { [string]$canonicalRecorded[0] } else { '' }
+    $divergent = @($canonicalRecorded | Where-Object { -not (Test-Issue628SamePath -Left $first -Right ([string]$_)) })
+    return [pscustomobject]@{
+        Resolved          = $true
+        Error             = $null
+        CanonicalExpected = $canonicalExpected
+        CanonicalRecorded = $canonicalRecorded
+        MatchesExpected   = (Test-Issue628SamePath -Left $canonicalExpected -Right $first)
+        Consistent        = ($canonicalRecorded.Count -gt 0 -and $divergent.Count -eq 0)
+    }
 }
 
 function Assert-VerifyCwdMarker {
@@ -507,12 +568,137 @@ function Assert-VerifyCwdMarker {
     )
     $lines = if (Test-Path -LiteralPath $MarkerFile) { @(Get-Content -LiteralPath $MarkerFile) } else { @() }
     Assert-Equal -Name "$Name`: verify chain ran (5 stub hooks recorded cwd)" -Expected 5 -Actual $lines.Count
-    $canonicalExpected = Resolve-Issue628CanonicalPath -Path $ExpectedDir
-    $canonicalLines = @($lines | ForEach-Object { Resolve-Issue628CanonicalPath -Path ([string]$_).Trim() })
-    Assert-Equal -Name "$Name`: verify chain cwd" -Expected $canonicalExpected -Actual ($canonicalLines | Select-Object -First 1) `
-        -Message "Expected every stub to run in '$ExpectedDir' ('$canonicalExpected' canonical), got: $($lines -join ', ')"
-    Assert-True -Name "$Name`: cwd consistent across the whole chain" `
-        -Condition (@($canonicalLines | Select-Object -Unique).Count -eq 1)
+
+    $comparison = Resolve-Issue628MarkerComparison -RecordedPaths ([string[]]$lines) -ExpectedDir $ExpectedDir
+    if (-not $comparison.Resolved) {
+        $resolutionFailure = "Could not canonicalize '$ExpectedDir' or one of the recorded paths ($($lines -join ', ')): $($comparison.Error)"
+        Write-TestResult -Name "$Name`: verify chain cwd" -Status Fail -Message $resolutionFailure
+        Write-TestResult -Name "$Name`: cwd consistent across the whole chain" -Status Fail -Message $resolutionFailure
+        return
+    }
+
+    Assert-True -Name "$Name`: verify chain cwd" -Condition $comparison.MatchesExpected `
+        -Message "Expected every stub to run in '$ExpectedDir' ('$($comparison.CanonicalExpected)' canonical), got: $($lines -join ', ') ('$($comparison.CanonicalRecorded -join ', ')' canonical)"
+    Assert-True -Name "$Name`: cwd consistent across the whole chain" -Condition $comparison.Consistent `
+        -Message "Stubs did not all run in one directory, got: $($lines -join ', ') ('$($comparison.CanonicalRecorded -join ', ')' canonical)"
+}
+
+Write-Host ""
+Write-Host "  #672: canonical path comparison at the marker assertion boundary" -ForegroundColor Cyan
+Write-Host "  ──────────────────────────────────────────────────" -ForegroundColor DarkGray
+
+$canonFx = New-Issue628FixtureDir
+try {
+    $siblingA  = Join-Path $canonFx 'sibling-a'
+    $siblingB  = Join-Path $canonFx 'sibling-b'
+    $parentDir = Join-Path $canonFx 'foo'
+    $childDir  = Join-Path $parentDir 'child'
+    $prefixDir = Join-Path $canonFx 'foobar'
+    New-Item -ItemType Directory -Force -Path $siblingA, $siblingB, $childDir, $prefixDir | Out-Null
+
+    $canonicalSiblingA = Resolve-Issue628CanonicalPath -Path $siblingA
+    $canonicalSiblingB = Resolve-Issue628CanonicalPath -Path $siblingB
+    $canonicalParent   = Resolve-Issue628CanonicalPath -Path $parentDir
+    $canonicalChild    = Resolve-Issue628CanonicalPath -Path $childDir
+    $canonicalPrefix   = Resolve-Issue628CanonicalPath -Path $prefixDir
+
+    Assert-True -Name "#672: siblings stay distinct after canonicalization" `
+        -Condition (-not (Test-Issue628SamePath -Left $canonicalSiblingA -Right $canonicalSiblingB)) `
+        -Message "'$canonicalSiblingA' and '$canonicalSiblingB' compared equal; canonicalization must not become existence-only matching."
+    Assert-True -Name "#672: parent and child stay distinct after canonicalization" `
+        -Condition (-not (Test-Issue628SamePath -Left $canonicalParent -Right $canonicalChild)) `
+        -Message "'$canonicalParent' and '$canonicalChild' compared equal; canonicalization must not become prefix matching."
+    Assert-True -Name "#672: foo and foobar stay distinct after canonicalization" `
+        -Condition (-not (Test-Issue628SamePath -Left $canonicalParent -Right $canonicalPrefix)) `
+        -Message "'$canonicalParent' and '$canonicalPrefix' compared equal; canonicalization must not become substring matching."
+
+    $siblingComparison = Resolve-Issue628MarkerComparison -RecordedPaths (, $siblingB * 5) -ExpectedDir $siblingA
+    Assert-True -Name "#672: a genuinely different directory still fails the marker assertion" `
+        -Condition (-not $siblingComparison.MatchesExpected) `
+        -Message "Recorded '$canonicalSiblingB' was accepted for expected '$canonicalSiblingA'."
+
+    $mixedComparison = Resolve-Issue628MarkerComparison -RecordedPaths @($siblingA, $siblingA, $siblingB, $siblingA, $siblingA) -ExpectedDir $siblingA
+    Assert-True -Name "#672: a chain that changed directory mid-run is reported inconsistent" `
+        -Condition (-not $mixedComparison.Consistent) `
+        -Message "Recorded $($mixedComparison.CanonicalRecorded -join ', ') was accepted as one directory."
+
+    $unresolvableComparison = Resolve-Issue628MarkerComparison -RecordedPaths (, $siblingA * 5) -ExpectedDir (Join-Path $canonFx 'never-created')
+    Assert-True -Name "#672: an unresolvable path reports a clean failure instead of throwing" `
+        -Condition ((-not $unresolvableComparison.Resolved) -and [bool]$unresolvableComparison.Error) `
+        -Message "Expected Resolved=false with a diagnostic, got Resolved=$($unresolvableComparison.Resolved) Error='$($unresolvableComparison.Error)'."
+
+    $mixedCaseDir = Join-Path $canonFx 'CaseVariantFixture'
+    New-Item -ItemType Directory -Force -Path $mixedCaseDir | Out-Null
+    if ($IsWindows) {
+        $lowerCaseSpelling = Join-Path $canonFx 'casevariantfixture'
+        $caseComparison = Resolve-Issue628MarkerComparison -RecordedPaths (, $lowerCaseSpelling * 5) -ExpectedDir $mixedCaseDir
+        Assert-True -Name "#672 (Windows): case-variant spellings are the same directory in both assertions" `
+            -Condition ($caseComparison.MatchesExpected -and $caseComparison.Consistent) `
+            -Message "Expected '$mixedCaseDir' and '$lowerCaseSpelling' to compare equal in both assertions, got MatchesExpected=$($caseComparison.MatchesExpected) Consistent=$($caseComparison.Consistent)."
+    } else {
+        $canonicalMixedCase = Resolve-Issue628CanonicalPath -Path $mixedCaseDir
+        Assert-True -Name "#672 (POSIX): case-variant spellings are different directories" `
+            -Condition (-not (Test-Issue628SamePath -Left $canonicalMixedCase -Right $canonicalMixedCase.ToLowerInvariant())) `
+            -Message "'$canonicalMixedCase' compared equal to its lowercased spelling on a case-sensitive filesystem."
+    }
+
+    if ($IsWindows) {
+        $longNamedDir = Join-Path $canonFx 'issue672-long-directory-name-for-alias'
+        New-Item -ItemType Directory -Force -Path $longNamedDir | Out-Null
+        $shortNameAlias = Get-Issue628ShortPathAlias -Path $longNamedDir
+        if (Test-Issue628SamePath -Left $shortNameAlias -Right $longNamedDir) {
+            $noAliasReason = "8.3 short-name generation is off for this volume; GetShortPathName returned '$shortNameAlias' unchanged."
+            Write-TestResult -Name "#672 (Windows): 8.3 alias is a distinct raw spelling" -Status Skip -Message $noAliasReason
+            Write-TestResult -Name "#672 (Windows): 8.3 alias canonicalizes to the long spelling" -Status Skip -Message $noAliasReason
+        } else {
+            Write-TestResult -Name "#672 (Windows): 8.3 alias is a distinct raw spelling" -Status Pass
+            $aliasComparison = Resolve-Issue628MarkerComparison -RecordedPaths (, $shortNameAlias * 5) -ExpectedDir $longNamedDir
+            Assert-True -Name "#672 (Windows): 8.3 alias canonicalizes to the long spelling" `
+                -Condition ($aliasComparison.MatchesExpected -and $aliasComparison.Consistent) `
+                -Message "Expected '$shortNameAlias' to canonicalize to '$($aliasComparison.CanonicalExpected)', got '$($aliasComparison.CanonicalRecorded -join ', ')'."
+        }
+    } else {
+        $symlinkTarget = Join-Path $canonFx 'real-parent'
+        $symlinkLeaf   = Join-Path $symlinkTarget 'leaf'
+        New-Item -ItemType Directory -Force -Path $symlinkLeaf | Out-Null
+        $symlinkParent = Join-Path $canonFx 'linked-parent'
+        $symlinkFailure = $null
+        try {
+            New-Item -ItemType SymbolicLink -Path $symlinkParent -Target $symlinkTarget -ErrorAction Stop | Out-Null
+        } catch {
+            $symlinkFailure = $_.Exception.Message
+        }
+        if ($symlinkFailure) {
+            Write-TestResult -Name "#672 (POSIX): symlinked parent is a distinct raw spelling" -Status Skip -Message "Could not create a symlink under the fixture: $symlinkFailure"
+            Write-TestResult -Name "#672 (POSIX): symlinked parent canonicalizes to the physical path" -Status Skip -Message "Could not create a symlink under the fixture: $symlinkFailure"
+        } else {
+            $symlinkedSpelling = Join-Path $symlinkParent 'leaf'
+            Assert-True -Name "#672 (POSIX): symlinked parent is a distinct raw spelling" `
+                -Condition (-not (Test-Issue628SamePath -Left $symlinkedSpelling -Right $symlinkLeaf)) `
+                -Message "'$symlinkedSpelling' and '$symlinkLeaf' are already the same string; the test cannot prove canonicalization did anything."
+            $symlinkComparison = Resolve-Issue628MarkerComparison -RecordedPaths (, $symlinkedSpelling * 5) -ExpectedDir $symlinkLeaf
+            Assert-True -Name "#672 (POSIX): symlinked parent canonicalizes to the physical path" `
+                -Condition ($symlinkComparison.MatchesExpected -and $symlinkComparison.Consistent) `
+                -Message "Expected '$symlinkedSpelling' to canonicalize to '$($symlinkComparison.CanonicalExpected)', got '$($symlinkComparison.CanonicalRecorded -join ', ')'."
+        }
+
+        if ($IsMacOS -and $canonFx.StartsWith('/var/')) {
+            $privateSpelling = '/private' + $canonFx
+            Assert-True -Name "#672 (macOS): /var and /private/var are distinct raw spellings" `
+                -Condition (-not (Test-Issue628SamePath -Left $privateSpelling -Right $canonFx)) `
+                -Message "'$privateSpelling' and '$canonFx' are already the same string."
+            $varComparison = Resolve-Issue628MarkerComparison -RecordedPaths (, $privateSpelling * 5) -ExpectedDir $canonFx
+            Assert-True -Name "#672 (macOS): /var and /private/var canonicalize to one directory" `
+                -Condition ($varComparison.MatchesExpected -and $varComparison.Consistent) `
+                -Message "Expected '$privateSpelling' to canonicalize to '$($varComparison.CanonicalExpected)', got '$($varComparison.CanonicalRecorded -join ', ')'."
+        } else {
+            $noVarAliasReason = if ($IsMacOS) { "the fixture temp directory '$canonFx' is not under /var/" } else { "not macOS" }
+            Write-TestResult -Name "#672 (macOS): /var and /private/var are distinct raw spellings" -Status Skip -Message $noVarAliasReason
+            Write-TestResult -Name "#672 (macOS): /var and /private/var canonicalize to one directory" -Status Skip -Message $noVarAliasReason
+        }
+    }
+} finally {
+    Remove-Item -LiteralPath $canonFx -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 # --- Scenario 1: worktree registry entry exists and is valid → worktree_path wins

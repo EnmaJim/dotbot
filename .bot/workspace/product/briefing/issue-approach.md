@@ -143,3 +143,21 @@ retiring the three weaker duplicates (`Get-CanonicalCwd` in
 `tests/Test-MockHarnessProviders.ps1:89-101` and `tests/Test-MockClaude.ps1:297-307`,
 and `New-TestProject`'s hard-coded `/private` prefix at
 `tests/Test-Helpers.psm1:341-343`). That work should be filed as its own task.
+
+## Implementation
+
+**Approach built:** A - Contain it in `tests/Test-Hooks.ps1`
+
+**Files changed:**
+- `tests/Test-Hooks.ps1` - extracted `Initialize-Issue628NativePath` (now also declares `GetShortPathName`) out of `Resolve-Issue628CanonicalPath`; added `Get-Issue628ShortPathAlias`, `Test-Issue628SamePath` (OrdinalIgnoreCase on Windows, Ordinal on macOS/Linux) and `Resolve-Issue628MarkerComparison`; made the POSIX branch throw when `/bin/pwd -P` fails instead of silently keeping the unresolved path; rewrote `Assert-VerifyCwdMarker` so both assertions use the one comparison rule and a resolution failure records two clean `Fail` results rather than aborting the file; added a `#672` coverage block ahead of the five scenarios.
+
+**Regression test:** `tests/Test-Hooks.ps1`, block `#672: canonical path comparison at the marker assertion boundary`. Run with `pwsh tests/Test-Hooks.ps1` (80 passed, 0 failed, 0 skipped / 80 total, 20.8s on Windows 11; was 71 total before).
+
+**Verified both ways:** three separate reversions were run against scratch copies of the file:
+1. Deleting the `GetLongPathName` segment-expansion loop from the Windows branch - `✗ #672 (Windows): 8.3 alias canonicalizes to the long spelling: Expected 'C:\Users\...\Temp\DO1F1C~1\ISSUE6~1' to canonicalize to 'C:\Users\...\Temp\dotbot-628-157c463e\issue672-long-directory-name-for-alias', got 'C:\Users\...\Temp\DO1F1C~1\ISSUE6~1, ...'` (79 passed, 1 failed).
+2. Forcing `Test-Issue628SamePath` to `Ordinal` on Windows (the old case-sensitive `Select-Object -Unique` rule) - `✗ #672 (Windows): case-variant spellings are the same directory in both assertions: Expected '...\CaseVariantFixture' and '...\casevariantfixture' to compare equal in both assertions, got MatchesExpected=False Consistent=True` (79 passed, 1 failed).
+3. Removing the try/catch from `Resolve-Issue628MarkerComparison` - the run aborts partway through the block at `493 | … resolved = (Resolve-Path -LiteralPath $Path -ErrorAction Stop).Provid …` and never reaches the remaining tests, which is exactly the abort the catch is there to prevent.
+
+The macOS symlink, macOS `/var` vs `/private/var` and POSIX case-sensitivity paths could not be executed on this Windows machine; they are first exercised by the Ubuntu and macOS CI jobs. `pwsh tests/Run-Tests.ps1` layers 1-3 was deliberately not run in this session (only the touched test file is run here).
+
+**Out of scope, noticed anyway:** the three weaker duplicate canonicalizers the decision parked - `Get-CanonicalCwd` in `tests/Test-MockHarnessProviders.ps1:89-101` and `tests/Test-MockClaude.ps1:297-307` (`.Path` rather than `.ProviderPath`, no Windows branch, path interpolated into a `/bin/sh -c` string), and `New-TestProject`'s hard-coded `/private` prefix at `tests/Test-Helpers.psm1:341-343`. Worth its own task, as the decision states.
