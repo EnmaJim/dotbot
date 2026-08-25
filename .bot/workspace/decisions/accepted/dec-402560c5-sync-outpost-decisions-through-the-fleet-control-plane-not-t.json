@@ -1,0 +1,48 @@
+{
+  "alternatives_considered": [
+    {
+      "option": "Make decisions a first-class Mothership domain in Dotbot.Server",
+      "reason_rejected": "The better end state, but it pays for stakeholder delivery by widening a required-typed delivery contract that four providers read directly, on the live question-notification path, for a feature whose core value — cross-project decision visibility — does not depend on that change. It also roughly triples the cost (700-900 lines across fifteen-plus files in two languages and two deployment units), adds blob storage as an availability dependency on decision ingest, and makes two Mothership-shaped servers both matter for one feature. The delivery-contract widening should be its own issue."
+    },
+    {
+      "option": "SQLite as the Mothership decision store, as the issue specifies",
+      "reason_rejected": "There is no SQLite anywhere in the repository — the only occurrence of the string is a sample answer option in a test script. Adopting it would introduce a third persistence technology alongside blob JSON on the .NET side and file JSON on the control-plane side, both of which are available and idiomatic."
+    },
+    {
+      "option": "Route decision push through the existing fleet store-and-forward command queue",
+      "reason_rejected": "Get-PendingFleetCommands marks a command leased on read and nothing ever re-queues a lease that is never completed, so a decision routed through it is lost silently if the runtime dies mid-flight. An outpost-local spool deleted only on a definite server answer has no such hole."
+    },
+    {
+      "option": "Add version and the history snapshot directly to each decision writer",
+      "reason_rejected": "There are six independent write sites, not two, and they are hand-copied variants of the same ConvertTo-Json | Set-Content line. Editing six copies of the same logic guarantees drift, and a missed site silently produces version-less records the 409 logic then has to tolerate. One shared module following the Dotbot.TaskFile precedent turns a six-way drift hazard into one implementation."
+    },
+    {
+      "option": "POST synchronously from the decision write path on the auto-sync trigger",
+      "reason_rejected": "An MCP tool call would block on network I/O and fail when the Mothership is unreachable, and the MCP host is a different process from the runtime that owns the control-plane connection. A spool drained by the existing heartbeat loop decouples the write from the network and gets retry and offline behaviour for free."
+    }
+  ],
+  "related_task_ids": [
+    "t_uxaU1Iid"
+  ],
+  "date": "2026-08-25",
+  "impact": "medium",
+  "type": "architecture",
+  "id": "dec-402560c5",
+  "supersedes": null,
+  "tags": [
+    "fleet",
+    "control-plane",
+    "decisions",
+    "sync",
+    "issue-596"
+  ],
+  "consequences": "Commits the project to the fleet control plane as the cross-outpost decision store, with JSON files on disk as its persistence. Cross-project decision visibility is for whoever is pointed at the control-plane UI server — operators — not for stakeholders reading the .NET Mothership dashboard, which gains no Decisions tab. The conflict diff and resolution surface land in src/ui/static/modules/decisions.js rather than Studio, so that acceptance criterion is met by relocation rather than literally. Sync is push-only: the fleet proxy allow-list has no /api/decisions mapping and the runtime HTTP API exposes no decision endpoints.\n\nStakeholder-to-channel routing through DeliveryOrchestrator is explicitly not built and is filed as out of scope. It is unreachable from PowerShell behind a contract whose Instance and Template members are required and read directly by all four delivery providers; widening it belongs in its own issue where a regression on the live question-notification path is contained to one thing. Synced decisions become visible; they are not delivered.\n\nMakes three things harder. Moving decisions to the .NET server later means either migrating the file store or running two stores — the version field and audit shape would survive the move, the routes and client would not. The CSRF exemption now covers a route that persists content, and Test-FleetControlPlaneAuth returns true when no api_key is configured, so an unkeyed control plane accepts cross-origin decision writes; this is inherited from the existing runtimes exemption but is now sharper and wants a follow-up. And sync_decisions is declared in the mothership settings section, next to its sync_tasks and sync_questions siblings, while the transport it gates is control_plane — an operator can enable one and not the other and get a toggle that does nothing, so the UI must disable it when control_plane is off.\n\nPays back one pre-existing debt as a side effect: routing all six writers through one module closes the data-loss holes where Update-Decision overwrites in place and Set-DecisionStatus deletes the prior file, making pre-edit decision content recoverable for the first time.",
+  "stakeholders": [],
+  "title": "Sync outpost decisions through the fleet control plane, not the .NET Mothership",
+  "related_decision_ids": [],
+  "context": "Issue #596 asks that decision records created on an outpost be pushed up to a Mothership so high-impact or stakeholder-bearing decisions are visible across projects instead of being siloed in one outpost's .bot/workspace/decisions tree. It specifies an ingest endpoint, an aggregated read endpoint, an outpost-side Sync-Decisions client with auto-sync triggers, a dotbot decision sync CLI command, stakeholder-to-channel routing through DeliveryOrchestrator, and a second block of optimistic-concurrency criteria: a version integer on every record, 409 Conflict on a stale version, a force re-sync flag, a conflict diff UI, and an audit log retaining both conflicting versions.\n\nNothing of this exists today. There is no /api/fleet/decisions route of any kind, no Mothership-side decision store, no Sync-Decisions function, no sync_decisions setting, no decision CLI verb, and no version field on the record in any writer. Several things the issue names do not exist as described and had to be re-homed regardless of approach: MothershipClient.psm1 (the #544 rename never happened), any *Controller.cs (the repository has no controllers; the .NET server uses minimal APIs), SQLite (no SQLite anywhere), and a Studio UI decision surface (src/studio-ui contains no decision code at all).\n\nTwo things do already exist and are load-bearing: a signed, authenticated outpost-to-Mothership request channel (Invoke-ControlPlaneRequest in ControlPlaneClient.psm1 against Test-FleetControlPlaneAuth in FleetAPI.psm1, carrying X-Dotbot-Mothership-Key), and a JSON-file fleet store with atomic writes (Write-FleetJson). Separately, the .NET Dotbot.Server owns multi-channel delivery through DeliveryOrchestrator, behind a question-shaped contract.\n\nThe operator was asked which server should be the Mothership for synced decisions: the existing PowerShell fleet control plane (control_plane.url), or the .NET Dotbot.Server as a new first-class decision domain (mothership.server_url). That single choice fixes the store technology, the host module for the sync client, where the cross-outpost view lives, and whether stakeholder delivery is reachable at all.",
+  "decision": "Decisions are a fleet control-plane concern. The PowerShell UI server acting as fleet control plane is the Mothership for decisions.\n\nConcretely: FleetAPI.psm1 gains Add-FleetDecision (version compare, 409 Conflict returning the stored server record, force override) and Get-FleetDecisions (aggregate with filters), backed by one JSON file per decision at <ControlDir>/fleet/decisions/<instance_id>/<decision_id>.json written through the existing atomic Write-FleetJson, with an append-only audit log at the sibling path <ControlDir>/fleet/decision-audit/. server.ps1 gains two route arms matching the six existing fleet arms exactly, and the CSRF exemption is widened — anchored to the decisions ingest path only — because it currently matches only /api/fleet/runtimes/* and the ingest POST would otherwise be rejected 403 before reaching the route. The outpost pushes through the existing Invoke-ControlPlaneRequest with a new path; no new transport and no new auth scheme.\n\nTwo design choices go beyond a literal reading of the option. First, the record write moves behind a new shared module Dotbot.DecisionFile with an src/mcp/modules shim, following the Dotbot.TaskFile precedent, because there are six independent decision write sites (five MCP tool scripts plus three sites in DecisionAPI.psm1), not the two the briefing assumed; version stamping and the local history snapshot are implemented once there and the six callers are rewired. Second, auto-sync does not POST from the write path — it appends a sync intent to an outpost-local spool that the existing control-plane heartbeat loop drains, because an MCP tool call must not block on network I/O and because the fleet command queue leases on read (Get-PendingFleetCommands) with no re-queue, which would drop a decision silently.\n\nDotbot.Server is not touched, the DeliveryContext / IQuestionDeliveryProvider contract is not widened, and no new persistence technology is introduced.",
+  "deprecation_reason": null,
+  "status": "accepted",
+  "superseded_by": null
+}
