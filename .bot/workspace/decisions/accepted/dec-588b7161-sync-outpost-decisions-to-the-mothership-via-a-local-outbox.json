@@ -1,0 +1,40 @@
+{
+  "alternatives_considered": [
+    {
+      "option": "Option B - shared decision store and a fleet decision service",
+      "reason_rejected": "Spends most of its budget reconstructing the issue's inaccurate framing rather than delivering the behaviour asked for. It requires a behaviour-preserving extraction of all seven MCP decision scripts and DecisionAPI.psm1 onto one module — a refactor over the only durable record of project decisions, where a regression malforms or loses decision files — plus a version backfill migration, two C# changes extending DeliveryOrchestrator to a second entity it was not designed for, and a new dashboard pane. Most of that cost is paid before any acceptance criterion in the issue is demonstrable. It remains available as a follow-up and Option A does not foreclose it."
+    },
+    {
+      "option": "SQLite Mothership decision store with a FleetController and DecisionRoutingController.cs, as the issue specifies",
+      "reason_rejected": "Presumes a C# fleet service that does not exist: src/server-dotnet has no MVC controllers at all and no fleet layer, and the fleet layer is the PowerShell FleetAPI.psm1. There is no SQLite anywhere in dotbot's own code, so it would introduce a new storage technology for a store the existing JSON-file-per-record fleet registry already handles at the scale involved."
+    },
+    {
+      "option": "Inline synchronous push at decision-write time instead of an outbox",
+      "reason_rejected": "Puts a network call with a timeout on the critical path of every decision write, including MCP tool calls, and still needs a queue file as a fallback when the Mothership is unreachable — so it pays for the queue anyway while adding latency and a new failure mode to a local file write."
+    }
+  ],
+  "title": "Sync outpost decisions to the Mothership via a local outbox drained by the control-plane heartbeat",
+  "impact": "medium",
+  "type": "architecture",
+  "context": "Issue #596 asks for cross-project visibility of decision records: an outpost should push a decision to the Mothership (POST /api/fleet/{instance_id}/decisions), the Mothership should store it and expose a filtered aggregate read (GET /api/fleet/decisions), stakeholders should be notified over the existing delivery channels, and edits should be protected by optimistic concurrency (a version integer, 409 Conflict carrying the server record, force re-sync, a conflict diff UI and an audit log). None of this exists. Decision records (src/ui/modules/DecisionAPI.psm1:161-179) carry impact and stakeholders but no version and no updated_at, and there is no post-write hook. Decisions have two independent writer families that never call each other: DecisionAPI.psm1 behind the dashboard HTTP routes, and five src/mcp/tools/decision-*/script.ps1 scripts that write the JSON file themselves. The fleet layer is PowerShell (src/ui/modules/FleetAPI.psm1) with a JSON-file-per-record registry, not the C# FleetController/DecisionRoutingController.cs the issue names; there is no SQLite anywhere in dotbot's own code; and the outpost client is ControlPlaneClient.psm1, not the MothershipClient.psm1 the issue names (an unfulfilled rename inherited from the closed #544). The operator was asked to choose between two approaches: Option A, an outbox drained by the existing heartbeat loop, reusing channels already in production; and Option B, extracting all decision writers into a single owning module with an inline post-write sync hook, a maintained index for the aggregate read, and a non-question delivery seam added to the .NET DeliveryOrchestrator.",
+  "date": "2026-08-25",
+  "deprecation_reason": null,
+  "tags": [
+    "fleet",
+    "decisions",
+    "sync",
+    "mothership",
+    "control-plane"
+  ],
+  "status": "accepted",
+  "consequences": "Commits the project to a duplicated version stamp across ten call sites rather than a single owning writer. That duplication is the identified silent-failure mode — a missed stamp writes a record whose version is stale relative to its content, and the next sync wins a comparison it should have lost — so it is defended twice: Add-FleetDecision rejects a record with no version outright, and a new tests/Test-DecisionSync.ps1 walks every decision write site and fails if one is unstamped. Commits to the heartbeat as the only transport, so a decision made with the runtime down syncs late rather than never; the outbox is durable and inspectable, but the delay is not alerted. Commits to a JSON directory scan for the aggregate read, adequate at fleet scale of tens of outposts but not a query engine, with no maintained index. Commits to delivering decisions as question-shaped cards, since DeliveryOrchestrator stays question-bound. Widening the CSRF exemption extends the blast radius of the pre-existing case where an empty control_plane.api_key makes Test-FleetControlPlaneAuth pass unconditionally, which is why the widening is by explicit path list rather than a prefix glob. Existing decision records have no version and cannot sync until their next edit; the manual CLI path stamps them, so a legacy record's first sync is also its first edit. Makes a later single-owner extraction easier rather than harder — the stamp already lives in a shared module, so that refactor would delete call sites rather than rework them.",
+  "supersedes": null,
+  "related_decision_ids": [],
+  "superseded_by": null,
+  "related_task_ids": [
+    "t_zkBRk6Sz"
+  ],
+  "id": "dec-588b7161",
+  "decision": "Option A — outbox on the heartbeat. A new shared module src/runtime/Modules/Dotbot.Decisions/ exposes Set-DecisionVersionStamp and Add-DecisionSyncOutboxEntry, loadable by both writer families through the module paths they already use. The record gains version (int, from 1) and updated_at, stamped at all ten decision write sites — DecisionAPI.psm1:184, :226, :276 and :288, plus decision-create:73, decision-update:59, decision-mark-accepted:36, decision-mark-deprecated:32 and decision-mark-superseded:41 and :51. Qualifying decisions (impact high, non-empty stakeholders, or manual force) are enqueued to <BotRoot>/.control/fleet/decision-outbox/<dec-id>.json. A new Dotbot.Runtime nested module Private/DecisionSync.psm1 drains that outbox one step per heartbeat tick inside the existing background runspace at ControlPlaneClient.psm1:181-230, POSTing through Invoke-ControlPlaneRequest: delete on 2xx, retain plus stash the server record on 409, retry next tick. On the Mothership, Add-FleetDecision and Get-FleetDecisions join FleetAPI.psm1, storing one JSON file per record under <ControlDir>/fleet/decisions/<instance_id>/ via the existing atomic Write-FleetJson, with the version compare, the 409-with-server_record, the force overwrite and an append-only conflict audit at fleet/decisions/_audit/<dec-id>.jsonl. Two routes are added to the fleet block in src/ui/server.ps1 behind Test-FleetControlPlaneAuth, and the CSRF exemption at src/ui/server.ps1:806-813 — currently scoped to /api/fleet/runtimes/* — is widened by explicit path list to admit the new POST. Stakeholder delivery goes through a new Send-DecisionNotification over the existing private Send-ServerNotification, with no change to src/server-dotnet. A sync_decisions setting is declared on the control_plane block. A dotbot decision sync --id [--force] verb dispatches to a new src/cli/decision.ps1, and the existing Decisions tab gains an \"All outposts\" scope plus a conflict badge and keep-local / keep-server diff.",
+  "stakeholders": []
+}
